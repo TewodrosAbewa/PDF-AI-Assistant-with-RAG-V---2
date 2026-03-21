@@ -1,4 +1,5 @@
 import streamlit as st
+from st_copy_button import st_copy_button
 import os
 import tempfile
 from dotenv import load_dotenv
@@ -18,6 +19,25 @@ from langchain_core.runnables import RunnableLambda, RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 from langchain_classic.memory import ConversationBufferWindowMemory
 from langchain_core.messages import AIMessage, HumanMessage
+from tomlkit import key
+from Vectorstore import (get_vectorstore, get_chat_history, format_retrieved_docs,
+is_confirmation, get_previous_question)
+from automatic_retry import safe_llm_call
+from export_to_pdf import export_chat_pdf
+import json
+
+CHAT_FILE = "chat_store.json"
+
+def load_chats():
+    if os.path.exists(CHAT_FILE):
+        with open(CHAT_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+def save_chats(chats):
+    with open(CHAT_FILE, "w") as f:
+        json.dump(chats, f)
+
 # ==============================
 # 1️ Environment Setup
 # ==============================
@@ -36,11 +56,23 @@ st.title("📄 PDF AI Assistant")
 # ==============================
 # 2️ Session Management
 # ==============================
+if "chats" not in st.session_state:
+    st.session_state.chats = load_chats()
+
+if "current_chat" not in st.session_state:
+    chat_id = str(uuid4())
+    # st.session_state.chats = []
+    st.session_state.current_chat = chat_id
+if st.session_state.current_chat not in st.session_state.chats:
+    st.session_state.chats[st.session_state.current_chat] = []
+
 if "session_id" not in st.session_state:
     st.session_state.session_id = str(uuid4())
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+# if "messages" not in st.session_state:
+#     st.session_state.messages = []
+if "active_branch" not in st.session_state:
+    st.session_state.active_branch = []
 
 if "memory" not in st.session_state:
     st.session_state.memory = ConversationBufferWindowMemory(
@@ -48,45 +80,25 @@ if "memory" not in st.session_state:
         k=6,                     
         return_messages=True         
     )
+def get_branch_messages():
+    branch_ids = st.session_state.active_branch
+    return [msg for msg in st.session_state.messages if msg["id"] in branch_ids]
 
 current_session = st.session_state.session_id
 
 memory = st.session_state.memory
-messages = st.session_state.messages
+current_chat = st.session_state.current_chat
+messages = st.session_state.chats.get(current_chat, [])
 
 # ==============================
 # 3️. Cached Vector Store
 # ==============================
 @st.cache_resource(show_spinner=False)
-def get_vectorstore(uploaded_file):
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
-        tmp_file.write(uploaded_file.getvalue())
-        temp_path = tmp_file.name
-
-    try:
-        loader = PyPDFLoader(temp_path)
-        docs = loader.load()
-        
-        embeddings = GoogleGenerativeAIEmbeddings(
-            model="gemini-embedding-001"
-        )
-        splitter = SpacyTextSplitter(chunk_size=1000, chunk_overlap=200)
-        splits = splitter.split_documents(docs)
-
-        vectorstore = FAISS.from_documents(
-            documents=splits,
-            embedding=embeddings
-        )
-
-        return vectorstore
-
-    finally:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+def get_cached_vectorstore(uploaded_file):
+    return get_vectorstore(uploaded_file)
 
 # ==============================
-# 4️⃣ Sidebar
+# 4️ Sidebar
 # ==============================
 with st.sidebar:
     st.header("Session Controls")
@@ -96,84 +108,98 @@ with st.sidebar:
 
     uploaded_file = st.file_uploader("Upload a PDF", type=None)
 
-    if st.button("New Session"):
-        st.session_state.session_id = str(uuid4())
+    # if st.button("New Session"):
+    #     st.session_state.session_id = str(uuid4())
+    #     st.rerun()
+    st.sidebar.subheader("Search Chat")
+
+    search_query = st.sidebar.text_input("Search messages")
+
+    if search_query:
+        for msg in messages:
+            for v in msg["versions"]:
+                if search_query.lower() in v["question"].lower() or search_query.lower() in v["answer"].lower():
+                    st.sidebar.write("🔎", v["question"])
+    # Export Chat to pdf
+    if st.sidebar.button("📄 Export Chat to PDF"):
+
+        pdf_file = export_chat_pdf(messages)
+
+        with open(pdf_file, "rb") as f:
+            st.sidebar.download_button(
+                label="Download PDF",
+                data=f,
+                file_name="chat_history.pdf",
+                mime="application/pdf"
+            )
+
+    
+    if st.sidebar.button("➕ New Chat"):
+
+        chat_id = str(uuid4())
+
+        st.session_state.chats[chat_id] = []
+        st.session_state.current_chat = chat_id
+
+        # reset memory
+        st.session_state.memory.clear()
+
+        # reset edit UI
+        if "edit_index" in st.session_state:
+            del st.session_state.edit_index
+        st.session_state.active_branch = []
         st.rerun()
 
-    if st.button("Clear This Session"):
-        st.session_state.chat_sessions[current_session] = []
+    if st.button("Clear This Chat"):
+        st.session_state.chats[st.session_state.current_chat] = []
+        save_chats(st.session_state.chats)
+        st.session_state.memory.clear()
+        st.session_state.active_branch = []
         st.rerun()
+
+    st.sidebar.title("Your Chats")
+    for chat_id, chat_messages in st.session_state.chats.items():
+        if chat_messages and chat_messages[0]["versions"]:
+            title = chat_messages[0]["versions"][0]["question"][:40]
+        else:
+            title = "New Chat"
+
+        with st.sidebar.expander(f"💬 {title}", expanded=False):
+
+            if st.button("Open", key = f"open_{chat_id}"):
+                st.session_state.current_chat =chat_id
+                st.rerun()
+            
+            if st.button("Delete", key=f"delete_{chat_id}"):
+
+                del st.session_state.chats[chat_id]
+                save_chats(st.session_state.chats)
+                
+                if not st.session_state.chats:
+                    new_id = str(uuid4())
+                    st.session_state.chats[new_id] = []
+                    st.session_state.current_chat = new_id
+                else:
+                    st.session_state.current_chat = list(st.session_state.chats.keys())[0]
+
+                st.rerun()
+
+
+        
 
 # ==============================
-# 5️⃣ Main Logic
+# 5️ Main Logic
 # ==============================
 if uploaded_file:
 
     with st.spinner("Processing document..."):
-        vectorstore = get_vectorstore(uploaded_file)
+        vectorstore = get_cached_vectorstore(uploaded_file)
         retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
 
     llm = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash",
         temperature=0.3,
     )
-
-    # Format retrieved docs
-    def format_docs(docs):
-        return "\n\n".join(doc.page_content for doc in docs)
-
-    # SHORT-TERM MEMORY WINDOW (last 6 messages)
-    memory = ConversationBufferWindowMemory(
-    memory_key="chat_history",  
-    k=6,                     
-    return_messages=True         
-    )
-
-    def format_chat_history(messages, window_size=6):
-        messages =memory.chat_memory.messages
-        recent_messages = messages[-window_size:]
-        formatted = ""
-        for msg in recent_messages:
-            if isinstance(msg, HumanMessage):
-                role = "User"
-            elif isinstance(msg, AIMessage):
-                role = "Assistant"
-            else:
-                role = "system"
-            formatted += f"{role}: {msg['content']}\n"
-        return formatted
-
-
-    def get_chat_history(memory):
-    # Returns the formatted chat history string for the prompt
-        mem = memory.load_memory_variables({})
-        return mem.get("chat_history", "")
-    
-    def is_confirmation(text):
-        confirmation_words = [
-"yes","yeah","yep","yup","ok","okay","sure","alright","right",
-"correct","true","indeed","affirmative",
-"yes please","yes, please","yes thank you","yes thanks",
-"sure please","sure, please","okay please",
-"that would be great","that would be helpful",
-"please do","go ahead","go ahead please","please continue",
-"absolutely","definitely","certainly","of course",
-"exactly","perfect","sounds good","looks good","works for me",
-"great","great idea","good idea",
-"yeah sure","yeah why not","yep sure","yep go ahead",
-"sure thing","why not","sounds great","sounds good to me",
-"I think so","I agree",
-"yes I would","yes I would like that","yes I would like an explanation",
-"yes explain","yes please explain","please explain",
-"can you explain","tell me more","more detail please"
-]
-        return any(word in text.lower() for word in confirmation_words)
-
-    def get_previous_question(memory):
-        for msg in reversed(memory.chat_memory.messages):
-            if msg.type == "human":
-                return msg.content
-        return None
 
     # Prompt WITH memory
     prompt = ChatPromptTemplate.from_template("""
@@ -196,10 +222,11 @@ Current Question:
 {question}
 """)
 
+
     # PURE LCEL CHAIN WITH MEMORY
     qa_chain = (
         {
-            "context": retriever | format_docs,
+            "context": retriever |format_retrieved_docs,
             "question": RunnablePassthrough(),
             "chat_history": RunnableLambda(lambda _: get_chat_history(memory)),
         }
@@ -208,15 +235,101 @@ Current Question:
         | StrOutputParser()
     )
 
+
     # Display chat history
-    for msg in messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+    # branch_messages = get_branch_messages()
+
+    # Prevent rendering old UI when chat is empty
+    # if not messages:
+    #     st.markdown("### 👋 New Chat")
+    #     st.write("Ask a question about your PDF.")
+
+    # else:
+    #     if len(messages) > 0:
+    for i, msg in enumerate(messages):
+
+        if "versions" not in msg:
+            msg["versions"] = []
+            msg["active_version"] = 0
+
+        if not msg["versions"]:
+            continue
+
+        active = msg["active_version"]
+        version = msg["versions"][active]
+        total = len(msg["versions"])
+
+        with st.chat_message("user"):
+
+            if "edit_index" in st.session_state and st.session_state.edit_index == i:
+
+                edited = st.text_input(
+                    "Edit question",
+                    value=version["question"],
+                    key=f"edit_box_{i}"
+                )
+
+                if st.button("update", key=f"update_{i}"):
+
+                    with st.spinner("Updating..."):
+
+                        answer = qa_chain.invoke(edited)
+
+                        msg["versions"].append({
+                            "question": edited,
+                            "answer": answer
+                        })
+
+                        msg["active_version"] = len(msg["versions"]) - 1
+
+                        del st.session_state.edit_index
+
+                        st.rerun()
+
+            else:
+                st.markdown(version["question"])
+
+            col1, col2, col3, col4, col5 = st.columns(5)
+
+            with col1:
+                st_copy_button(
+                    text=version["question"],
+                    before_copy_label="📋",
+                    after_copy_label="✅",
+                    key=f"copy_{i}"
+                )
+
+            with col2:
+                if st.button("<", key=f"prev_{i}") and active > 0:
+                    msg["active_version"] -= 1
+                    st.rerun()
+
+            with col3:
+                st.write(f"Version {active+1}/{total}")
+
+            with col4:
+                if st.button(">", key=f"next_{i}") and active < total-1:
+                    msg["active_version"] += 1
+                    st.rerun()
+
+            with col5:
+                if st.button("✏️", key=f"edit_{i}"):
+                    st.session_state.edit_index = i
+                    st.rerun()
+
+        with st.chat_message("assistant"):
+            st.markdown(version["answer"])
+
 
     # User input
     if user_query := st.chat_input("Ask a question about your PDF:"):
+        user_message = {
+            "id": str(uuid4()),
+            "versions": [],
+            "active_version": 0
+        }
 
-        messages.append({"role": "user", "content": user_query})
+
         memory.chat_memory.add_user_message(user_query)
 
         with st.chat_message("user"):
@@ -225,23 +338,34 @@ Current Question:
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
                 try:
-                    
+                    answer = None
                     if is_confirmation(user_query):
                         prev_question = get_previous_question(memory)
 
                         prompt_explain =f""" 
-The Previous question was not answerable based on the document context.
-The user has asked for an explanation. Please provide a detailed explanation based on your knowledge about the question: {prev_question}"""
+                                    Explain the following question in detail using your knowledge {prev_question}"""
                         answer = llm.invoke(prompt_explain).content
 
                     else:
-                        answer = qa_chain.invoke(user_query)
-                    st.markdown(answer)
+                        docs = retriever.invoke(user_query)
+                        if len(docs) == 0:
 
-                    messages.append(
-                        {"role": "assistant", "content": answer}
-                    )
+                            answer = llm.invoke(f' Answer using your general knowledge:\{user_query}').content
+                        else:
+                            answer = qa_chain.invoke(user_query)
+                    if answer is None:
+                        answer = "Sorry, something went wrong while generating the response"
+
+                    user_message["versions"].append({
+                        "question": user_query, 
+                        "answer": answer})
+                    
+                    st.session_state.chats[st.session_state.current_chat].append(user_message)
+                    save_chats(st.session_state.chats)
+
                     memory.chat_memory.add_ai_message(answer)
+                    st.markdown(answer)
+                    st.rerun()
 
                 except Exception as e:
                     st.error(f"Error: {e}")
