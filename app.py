@@ -6,13 +6,9 @@ from dotenv import load_dotenv
 from uuid import uuid4
 
 # LangChain imports
-from langchain_google_genai import (
-    ChatGoogleGenerativeAI,
-    GoogleGenerativeAIEmbeddings,
-)
-from langchain_text_splitters import SpacyTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain_community.document_loaders import PyPDFLoader, UnstructuredFileLoader
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda, RunnablePassthrough
@@ -23,6 +19,7 @@ from tomlkit import key
 from Vectorstore import (get_vectorstore, get_chat_history, format_retrieved_docs,
 is_confirmation, get_previous_question)
 from automatic_retry import safe_llm_call
+from generate_chat_title import generate_chat_title
 from export_to_pdf import export_chat_pdf
 import json
 
@@ -69,8 +66,7 @@ if st.session_state.current_chat not in st.session_state.chats:
 if "session_id" not in st.session_state:
     st.session_state.session_id = str(uuid4())
 
-# if "messages" not in st.session_state:
-#     st.session_state.messages = []
+
 if "active_branch" not in st.session_state:
     st.session_state.active_branch = []
 
@@ -108,9 +104,7 @@ with st.sidebar:
 
     uploaded_file = st.file_uploader("Upload a PDF", type=None)
 
-    # if st.button("New Session"):
-    #     st.session_state.session_id = str(uuid4())
-    #     st.rerun()
+    # Search chat
     st.sidebar.subheader("Search Chat")
 
     search_query = st.sidebar.text_input("Search messages")
@@ -133,7 +127,7 @@ with st.sidebar:
                 mime="application/pdf"
             )
 
-    
+    # Add chat
     if st.sidebar.button("➕ New Chat"):
 
         chat_id = str(uuid4())
@@ -159,11 +153,17 @@ with st.sidebar:
 
     st.sidebar.title("Your Chats")
     for chat_id, chat_messages in st.session_state.chats.items():
-        if chat_messages and chat_messages[0]["versions"]:
-            title = chat_messages[0]["versions"][0]["question"][:40]
+        if chat_messages and "title" in chat_messages[0]:
+            title = chat_messages[0]["title"]
+
+        elif chat_messages and chat_messages[0]["versions"]:
+            first_q = chat_messages[0]["versions"][0]["question"]
+            title = generate_chat_title(ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.3,), first_q)
+            chat_messages[0]["title"] = title
+            save_chats(st.session_state.chats)
+
         else:
             title = "New Chat"
-
         with st.sidebar.expander(f"💬 {title}", expanded=False):
 
             if st.button("Open", key = f"open_{chat_id}"):
@@ -236,16 +236,7 @@ Current Question:
     )
 
 
-    # Display chat history
-    # branch_messages = get_branch_messages()
 
-    # Prevent rendering old UI when chat is empty
-    # if not messages:
-    #     st.markdown("### 👋 New Chat")
-    #     st.write("Ask a question about your PDF.")
-
-    # else:
-    #     if len(messages) > 0:
     for i, msg in enumerate(messages):
 
         if "versions" not in msg:

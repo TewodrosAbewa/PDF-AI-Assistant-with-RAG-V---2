@@ -1,0 +1,15 @@
+streamlit
+st-copy-button
+python-dotenv
+langchain
+langchain-core
+langchain-google-genai
+langchain-community
+faiss-cpu
+pypdf
+pymupdf
+sentence-transformers
+google-generativeai
+tiktoken
+tomlkit
+reportlab

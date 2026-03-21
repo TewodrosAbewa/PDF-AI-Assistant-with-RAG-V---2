@@ -86,3 +86,5 @@ def get_previous_question(memory):
         if msg.type == "human":
             return msg.content
     return None
+
+
